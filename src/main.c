@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
@@ -13,6 +14,7 @@
 #include "esp_wifi.h"
 #include "nvs_flash.h"
 
+#include "deye.h"
 #include "secrets.h" // WIFI_SSID, WIFI_PASSWORD, SLACK_BOT_TOKEN, SLACK_CHANNEL
 
 static const char *TAG = "deye";
@@ -175,15 +177,28 @@ done:
 /* ---------------------------------------------------------------- main */
 
 // HTTPS (TLS handshake) needs far more stack than the default 3.5 KB main task has.
-#define SLACK_TASK_STACK 12288
+#define MONITOR_TASK_STACK 12288
+#define REPORT_PERIOD_MS   30000
 
-static void slack_task(void *arg)
+static void monitor_task(void *arg)
 {
-    // Test loop: send a message every 5 seconds. Replace with real Deye events later.
+    TickType_t last_wake = xTaskGetTickCount();
     while (true) {
         wifi_wait_connected(portMAX_DELAY);
-        slack_post_message("Test message");
-        vTaskDelay(pdMS_TO_TICKS(5000));
+
+        deye_battery_t bat;
+        if (deye_read_battery(&bat) == ESP_OK) {
+            const char *state = bat.power > 0 ? "discharging" : bat.power < 0 ? "charging" : "idle";
+            char msg[160];
+            snprintf(msg, sizeof(msg), ":battery: Battery: *%d%%* | %d W (%s)",
+                     bat.soc, abs(bat.power), state);
+            ESP_LOGI(TAG, "%s", msg);
+            slack_post_message(msg);
+        } else {
+            ESP_LOGE(TAG, "Battery read failed, will retry in %d s", REPORT_PERIOD_MS / 1000);
+        }
+
+        xTaskDelayUntil(&last_wake, pdMS_TO_TICKS(REPORT_PERIOD_MS));
     }
 }
 
@@ -198,5 +213,5 @@ void app_main(void)
 
     wifi_init_sta();
 
-    xTaskCreate(slack_task, "slack", SLACK_TASK_STACK, NULL, 5, NULL);
+    xTaskCreate(monitor_task, "monitor", MONITOR_TASK_STACK, NULL, 5, NULL);
 }
