@@ -178,27 +178,127 @@ done:
 
 // HTTPS (TLS handshake) needs far more stack than the default 3.5 KB main task has.
 #define MONITOR_TASK_STACK 12288
-#define REPORT_PERIOD_MS   30000
+#define CHECK_PERIOD_MS    30000
+
+/* Slack alerts:
+ *   1/2. SOC drops below LOW_SOC_THRESHOLD   -> one alert (with charging/discharging state)
+ *        SOC back at/above LOW_SOC_THRESHOLD -> one "recovered" message
+ *   3.   While SOC is below the threshold, the battery switches charging <-> discharging
+ *        -> one message per switch.
+ * Nothing is repeated while the situation stays the same. */
+#define LOW_SOC_THRESHOLD    40  // %; "low" = SOC below this
+#define LOW_SOC_HYSTERESIS   0   // %; e.g. 2 = must reach 42% to count as recovered
+#define IDLE_POWER_W         50  // |battery power| <= this counts as idle (not reported)
+#define STATE_CONFIRM_CHECKS 2   // new charging/discharging state must hold this many checks
+#define OFFLINE_ALERT_MS     (20 * 60 * 1000) // battery reads failing this long -> one Slack alert
+
+typedef enum { BAT_IDLE, BAT_CHARGING, BAT_DISCHARGING } bat_state_t;
+
+static bat_state_t battery_state(const deye_battery_t *bat)
+{
+    if (bat->power > IDLE_POWER_W) return BAT_DISCHARGING;
+    if (bat->power < -IDLE_POWER_W) return BAT_CHARGING;
+    return BAT_IDLE;
+}
+
+static const char *state_name(bat_state_t s)
+{
+    return s == BAT_CHARGING ? "charging" : s == BAT_DISCHARGING ? "discharging" : "idle";
+}
 
 static void monitor_task(void *arg)
 {
+    bool low = false;                    // "at/below threshold" already reported to Slack
+    bat_state_t reported = BAT_IDLE;     // charging/discharging state last reported
+    bat_state_t candidate = BAT_IDLE;    // last non-idle state seen, for confirmation
+    int candidate_checks = 0;
+    bool failing = false;                // battery reads currently failing
+    bool offline_reported = false;       // "can't reach inverter" already posted
+    TickType_t fail_since = 0;
     TickType_t last_wake = xTaskGetTickCount();
+
     while (true) {
         wifi_wait_connected(portMAX_DELAY);
 
         deye_battery_t bat;
-        if (deye_read_battery(&bat) == ESP_OK) {
-            const char *state = bat.power > 0 ? "discharging" : bat.power < 0 ? "charging" : "idle";
-            char msg[160];
-            snprintf(msg, sizeof(msg), ":battery: Battery: *%d%%* | %d W (%s)",
-                     bat.soc, abs(bat.power), state);
-            ESP_LOGI(TAG, "%s", msg);
-            slack_post_message(msg);
-        } else {
-            ESP_LOGE(TAG, "Battery read failed, will retry in %d s", REPORT_PERIOD_MS / 1000);
+        if (deye_read_battery(&bat) != ESP_OK) {
+            ESP_LOGE(TAG, "Battery read failed, will retry in %d s", CHECK_PERIOD_MS / 1000);
+            if (!failing) {
+                failing = true;
+                fail_since = xTaskGetTickCount();
+            }
+            // One alert after OFFLINE_ALERT_MS of continuous failures; retried if the post fails.
+            if (!offline_reported && xTaskGetTickCount() - fail_since >= pdMS_TO_TICKS(OFFLINE_ALERT_MS)) {
+                char alert[160];
+                snprintf(alert, sizeof(alert),
+                         ":black_circle: :x: *Inverter unreachable* for %d minutes (Wi-Fi dongle %s)",
+                         OFFLINE_ALERT_MS / 60000, DONGLE_IP);
+                offline_reported = slack_post_message(alert) == ESP_OK;
+            }
+            goto next;
         }
 
-        xTaskDelayUntil(&last_wake, pdMS_TO_TICKS(REPORT_PERIOD_MS));
+        if (offline_reported) {
+            int down_min = (int)((uint64_t)(xTaskGetTickCount() - fail_since) * portTICK_PERIOD_MS / 60000);
+            char alert[160];
+            snprintf(alert, sizeof(alert),
+                     ":large_green_circle: :link: *Inverter reachable again* (was down ~%d min) | battery *%d%%*",
+                     down_min, bat.soc);
+            offline_reported = slack_post_message(alert) != ESP_OK; // keep flag to retry on failure
+        }
+        if (!offline_reported) failing = false;
+
+        bat_state_t now = battery_state(&bat);
+        if (now != BAT_IDLE) {
+            if (now == candidate) {
+                candidate_checks++;
+            } else {
+                candidate = now;
+                candidate_checks = 1;
+            }
+        }
+        bat_state_t confirmed = candidate_checks >= STATE_CONFIRM_CHECKS ? candidate : BAT_IDLE;
+
+        ESP_LOGI(TAG, "Battery %d%% | %d W (%s) | low=%d reported=%s",
+                 bat.soc, abs(bat.power), state_name(now), low, state_name(reported));
+
+        // Each status is only remembered once Slack accepted the message, so a failed post is retried.
+        char msg[200];
+
+        // Charging <-> discharging switch: always tracked, but only reported while the battery is low.
+        if (confirmed != BAT_IDLE && confirmed != reported) {
+            if (low && reported != BAT_IDLE) {
+                if (confirmed == BAT_CHARGING) {
+                    snprintf(msg, sizeof(msg),
+                             ":large_yellow_circle: :zap: *Charging started* | battery *%d%%* | %d W",
+                             bat.soc, abs(bat.power));
+                } else {
+                    snprintf(msg, sizeof(msg),
+                             ":red_circle: :arrow_down: *Discharging started* | battery *%d%%* | %d W",
+                             bat.soc, abs(bat.power));
+                }
+                if (slack_post_message(msg) == ESP_OK) reported = confirmed;
+            } else {
+                reported = confirmed; // not low (or first state after boot) - track silently
+            }
+        }
+
+        // Threshold: one alert when the SOC drops below it, one when it is back at/above it.
+        bat_state_t shown = reported != BAT_IDLE ? reported : now;
+        if (!low && bat.soc < LOW_SOC_THRESHOLD) {
+            snprintf(msg, sizeof(msg), "%s *Battery low: %d%%* | %s %d W",
+                     shown == BAT_CHARGING ? ":large_yellow_circle: :zap:" : ":red_circle: :arrow_down:",
+                     bat.soc, state_name(shown), abs(bat.power));
+            if (slack_post_message(msg) == ESP_OK) low = true;
+        } else if (low && bat.soc >= LOW_SOC_THRESHOLD + LOW_SOC_HYSTERESIS) {
+            snprintf(msg, sizeof(msg),
+                     ":large_green_circle: :white_check_mark: *Battery recovered: %d%%* | %s %d W",
+                     bat.soc, state_name(shown), abs(bat.power));
+            if (slack_post_message(msg) == ESP_OK) low = false;
+        }
+
+    next:
+        xTaskDelayUntil(&last_wake, pdMS_TO_TICKS(CHECK_PERIOD_MS));
     }
 }
 
